@@ -144,6 +144,15 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
             if not walls[home_x][i]: #if in this coordinate there is no wall
                 self.home_positions.append((home_x,i)) #we found a path that let us go home
 
+        if self.red:
+            entry_x = walls.width // 2
+        else:
+            entry_x = walls.width // 2 - 1
+        self.enemy_entry_positions = [
+            (entry_x, y) for y in range(walls.height) if not walls[entry_x][y]
+        ]
+        self.target_entry = None
+        self.target_food = None
         self.returning = False
 
     def _get_dangerous_ghosts(self, game_state, my_pos, scared_limit=2):
@@ -184,6 +193,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
             if (my_state.num_carrying >= 4 or closest_danger_ghost <= 4 or food_left <= 2 or moves_left <= 15): #for any of this cases, we go to the base
                 self.returning = True
 
+        self._update_attack_target(game_state)
         actions = game_state.get_legal_actions(self.index) #my actions
         if Directions.STOP in actions and len(actions) > 1:
             actions.remove(Directions.STOP) #we don't want to stop
@@ -242,6 +252,62 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
                 if g_dist <= my_dist + 3:
                     return True
         return False
+
+    def _update_attack_target(self, game_state): #update place to attack
+        if self.returning:
+            self.target_entry = None
+            self.target_food = None
+            return
+
+        agent_state = game_state.get_agent_state(self.index)
+        if agent_state.is_pacman:
+            self.target_entry = None
+            food_list = self.get_food(game_state).as_list()
+            if self.target_food not in food_list:
+                self.target_food = None
+            return
+
+        food_list = self.get_food(game_state).as_list()
+        if not food_list or not self.enemy_entry_positions:
+            self.target_entry = None
+            self.target_food = None
+            return
+
+        my_pos = game_state.get_agent_position(self.index)
+        dangerous_ghosts, _ = self._get_dangerous_ghosts(game_state, my_pos)
+        dangerous_ghosts = [pos for pos, _ in dangerous_ghosts]
+
+        target_is_valid = (
+            self.target_food in food_list
+            and self.target_entry in self.enemy_entry_positions
+        )
+        target_is_blocked = target_is_valid and any(
+            self.get_maze_distance(self.target_entry, ghost) <= 2
+            for ghost in dangerous_ghosts
+        )
+        if target_is_valid and not target_is_blocked:
+            return
+
+        best_route = float('inf')
+        for food in food_list:
+            for entry in self.enemy_entry_positions:
+                route_cost = self.get_maze_distance(my_pos, entry)
+                route_cost += self.get_maze_distance(entry, food)
+
+                if dangerous_ghosts:
+                    nearest_defender = min(
+                        self.get_maze_distance(entry, ghost)
+                        for ghost in dangerous_ghosts
+                    )
+                    if nearest_defender <= 2:
+                        route_cost += 25
+                    else:
+                        route_cost += max(0, 4 - nearest_defender)
+
+                if route_cost < best_route:
+                    best_route = route_cost
+                    self.target_entry = entry
+                    self.target_food = food
     
     def get_features(self, game_state, action):
         features = util.Counter()
@@ -251,53 +317,43 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
         agent_state = successor.get_agent_state(self.index) #state of successor
         my_pos = agent_state.get_position() #position of successor
 
+        current_state = game_state.get_agent_state(self.index)
+        if self.target_entry is not None and not current_state.is_pacman:
+            current_pos = game_state.get_agent_position(self.index)
+            if current_pos is not None:
+                current_distance = self.get_maze_distance(
+                    nearest_point(current_pos), self.target_entry
+                )
+                next_distance = self.get_maze_distance(
+                    nearest_point(my_pos), self.target_entry
+                )
+                features['entry_progress'] = current_distance - next_distance
+
         dangerous_info, closest_danger_ghost = self._get_dangerous_ghosts(successor, my_pos) #dangerous ghosts
         dangerous_ghosts = [pos for pos, _ in dangerous_info]
 
         if food_list:
             if agent_state.is_pacman: # if we are pacman, we search for food
-                min_distance = float('inf')
-                for food in food_list:
-                    distance = self.get_maze_distance(my_pos, food)
-                    if self._is_risky_dead_end(successor, my_pos, food, dangerous_ghosts): #risky path
-                        distance += 12 #penalize this risky path
-                    if distance < min_distance:
-                        min_distance = distance
+                if self.target_food in food_list:
+                    min_distance = self.get_maze_distance(my_pos, self.target_food)
+                else:
+                    min_distance = float('inf')
+                    for food in food_list:
+                        distance = self.get_maze_distance(my_pos, food)
+                        if self._is_risky_dead_end(successor, my_pos, food, dangerous_ghosts): #risky path
+                            distance += 12 #penalize this risky path
+                        if distance < min_distance:
+                            min_distance = distance
 
             else: #if we are a ghost, we search for the best entrance
-                walls = successor.get_walls()
-                if self.red:
-                    entry_x = walls.width // 2
+                if self.target_entry is not None:
+                    min_distance = self.get_maze_distance(my_pos, self.target_entry)
+                    if self.target_food in food_list:
+                        min_distance += self.get_maze_distance(
+                            self.target_entry, self.target_food
+                        )
                 else:
-                    entry_x = walls.width // 2 - 1
-
-                entry_positions = [] #possible entries to enemy base
-                for y in range(walls.height):
-                    if not walls[entry_x][y]:
-                        entry_positions.append((entry_x, y))
-
-                min_distance = float('inf')
-                if entry_positions: 
-                    for food in food_list: #food and entrance
-                        for entry in entry_positions:
-                            route_cost = self.get_maze_distance(my_pos, entry)
-                            route_cost += self.get_maze_distance(entry, food)
-
-                            if dangerous_ghosts: #danger ghost
-                                nearest_defender = float('inf')
-                                for ghost in dangerous_ghosts:
-                                    distance = self.get_maze_distance(entry, ghost)
-                                    if distance < nearest_defender:
-                                        nearest_defender = distance
-
-                                if nearest_defender <= 2:
-                                    route_cost += 25
-                                else:
-                                    route_cost += max(0, 4 - nearest_defender)
-
-                            if route_cost < min_distance:
-                                min_distance = route_cost
-                else:
+                    min_distance = float('inf')
                     for food in food_list:
                         distance = self.get_maze_distance(my_pos, food)
                         if distance < min_distance:
@@ -319,7 +375,11 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
                     continue
 
                 opp_dist = self.get_maze_distance(my_cell, nearest_point(opp_pos))
-                if agent_state.scared_timer > 0 and opp_dist <= 3:
+                if (
+                    agent_state.scared_timer > 0
+                    and opp_dist <= 3
+                    and agent_state.num_carrying > 0
+                ):
                     features['danger'] += (4 - opp_dist) * 20
                 elif agent_state.scared_timer == 0 and opp_dist <= 5:
                     invader_dists.append(opp_dist)
@@ -333,7 +393,11 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
                 opp_pos = opp_state.get_position()
                 if opp_state.is_pacman and opp_pos is not None:
                     opp_dist = self.get_maze_distance(my_pos, nearest_point(opp_pos))
-                    if agent_state.scared_timer > 0 and opp_dist <= 3:
+                    if (
+                        agent_state.scared_timer > 0
+                        and opp_dist <= 3
+                        and agent_state.num_carrying > 0
+                    ):
                         features['danger'] += (4 - opp_dist) * 5
 
         capsules = self.get_capsules(successor) #capsules to eat
@@ -354,7 +418,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
         if self.returning: #values if we want to go home
             return {'successor_score': 0, 'distance_to_food': 0, 'return_cost': -18, 'danger': -8, 'capsule_distance': -30, 'invader_catch_dist': 8,}
         #values if we are attacking
-        return {'successor_score': 100, 'distance_to_food': -2.5, 'return_cost': -1.5, 'danger': -10, 'capsule_distance': -30,'invader_catch_dist': 8,}
+        return {'successor_score': 100, 'distance_to_food': -2.5, 'entry_progress': 12.5, 'return_cost': -1.5, 'danger': -10, 'capsule_distance': -30,'invader_catch_dist': 8,}
 
 
 
